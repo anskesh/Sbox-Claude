@@ -225,6 +225,57 @@ public static class ClaudeBridge
 
 	public static int HandlerCount => _handlers.Count;
 
+	/// <summary>
+	/// Resolves a path relative to <paramref name="rootPath"/> and verifies the
+	/// canonicalised result stays inside it. Defends against:
+	///   * traversal via "..\.." segments,
+	///   * prefix bypass where rootPath="C:\game" and target="C:\game-evil\..."
+	///     because plain StartsWith( rootPath ) would match.
+	/// Throws <see cref="UnauthorizedAccessException"/> if the path escapes.
+	/// </summary>
+	public static string ResolveProjectPath( string rootPath, params string[] parts )
+	{
+		if ( string.IsNullOrEmpty( rootPath ) )
+			throw new InvalidOperationException( "Project root path is not available" );
+
+		string combined = rootPath;
+		if ( parts is { Length: > 0 } )
+		{
+			var all = new string[parts.Length + 1];
+			all[0] = rootPath;
+			Array.Copy( parts, 0, all, 1, parts.Length );
+			combined = Path.Combine( all );
+		}
+
+		var fullPath = Path.GetFullPath( combined );
+		var rootFull = Path.GetFullPath( rootPath );
+
+		// Normalise both with a trailing separator so "C:\game" does not
+		// accidentally match "C:\game-evil\..." via plain prefix comparison.
+		if ( !rootFull.EndsWith( Path.DirectorySeparatorChar )
+			&& !rootFull.EndsWith( Path.AltDirectorySeparatorChar ) )
+			rootFull += Path.DirectorySeparatorChar;
+
+		var withSep = fullPath;
+		if ( !withSep.EndsWith( Path.DirectorySeparatorChar )
+			&& !withSep.EndsWith( Path.AltDirectorySeparatorChar ) )
+			withSep += Path.DirectorySeparatorChar;
+
+		// Case-insensitive on Windows (NTFS), case-sensitive elsewhere.
+		var cmp = OperatingSystem.IsWindows()
+			? StringComparison.OrdinalIgnoreCase
+			: StringComparison.Ordinal;
+
+		// Allow either: target strictly inside root, or target == root itself.
+		if ( !withSep.StartsWith( rootFull, cmp ) )
+		{
+			throw new UnauthorizedAccessException(
+				$"Path '{fullPath}' is outside the project root" );
+		}
+
+		return fullPath;
+	}
+
 	static void Register( string name, IBridgeHandler handler )
 	{
 		_handlers[name] = handler;
@@ -476,7 +527,7 @@ public class ListProjectFilesHandler : IBridgeHandler
 
 		var searchDir = string.IsNullOrEmpty( dir )
 			? rootPath
-			: Path.Combine( rootPath, dir );
+			: ClaudeBridge.ResolveProjectPath( rootPath, dir );
 
 		if ( !Directory.Exists( searchDir ) )
 			return Task.FromResult<object>( new { error = $"Directory not found: {dir}", files = Array.Empty<string>() } );
@@ -497,10 +548,7 @@ public class ReadFileHandler : IBridgeHandler
 	{
 		var rootPath = Project.Current.GetRootPath();
 		var filePath = p.GetProperty( "path" ).GetString();
-		var fullPath = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
-
-		if ( !fullPath.StartsWith( rootPath, StringComparison.OrdinalIgnoreCase ) )
-			return Task.FromResult<object>( new { error = "Path traversal denied" } );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File not found: {filePath}" } );
 
@@ -516,10 +564,7 @@ public class WriteFileHandler : IBridgeHandler
 		var rootPath = Project.Current.GetRootPath();
 		var filePath = p.GetProperty( "path" ).GetString();
 		var content  = p.GetProperty( "content" ).GetString();
-		var fullPath = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
-
-		if ( !fullPath.StartsWith( rootPath, StringComparison.OrdinalIgnoreCase ) )
-			return Task.FromResult<object>( new { error = "Path traversal denied" } );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 
 		Directory.CreateDirectory( Path.GetDirectoryName( fullPath ) );
 		File.WriteAllText( fullPath, content );
@@ -537,7 +582,7 @@ public class CreateScriptHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName  = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath  = Path.Combine( rootPath, directory, fileName );
+		var fullPath  = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -563,10 +608,7 @@ public class EditScriptHandler : IBridgeHandler
 	{
 		var rootPath = Project.Current.GetRootPath();
 		var filePath = p.GetProperty( "path" ).GetString();
-		var fullPath = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
-
-		if ( !fullPath.StartsWith( rootPath, StringComparison.OrdinalIgnoreCase ) )
-			return Task.FromResult<object>( new { error = "Path traversal denied" } );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File not found: {filePath}" } );
 
@@ -600,10 +642,7 @@ public class DeleteScriptHandler : IBridgeHandler
 	{
 		var rootPath = Project.Current.GetRootPath();
 		var filePath = p.GetProperty( "path" ).GetString();
-		var fullPath = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
-
-		if ( !fullPath.StartsWith( rootPath, StringComparison.OrdinalIgnoreCase ) )
-			return Task.FromResult<object>( new { error = "Path traversal denied" } );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File not found: {filePath}" } );
 
@@ -636,10 +675,9 @@ public class LoadSceneHandler : IBridgeHandler
 		var scenePath = p.GetProperty( "path" ).GetString();
 		var rootPath  = Project.Current.GetRootPath();
 
-		// Try as relative path first, then absolute
-		var fullPath = Path.IsPathRooted( scenePath )
-			? scenePath
-			: Path.GetFullPath( Path.Combine( rootPath, scenePath ) );
+		// Both relative and absolute paths are accepted but must resolve
+		// inside the project root — ResolveProjectPath enforces that.
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, scenePath );
 
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Scene file not found: {scenePath}" } );
@@ -687,7 +725,7 @@ public class CreateSceneHandler : IBridgeHandler
 		var subdir   = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Scenes";
 
 		var fileName = name.EndsWith( ".scene" ) ? name : $"{name}.scene";
-		var fullPath = Path.Combine( rootPath, subdir, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, subdir, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Scene already exists: {subdir}/{fileName}" } );
@@ -1458,7 +1496,7 @@ public class GetAssetInfoHandler : IBridgeHandler
 	{
 		var rootPath = Project.Current.GetRootPath();
 		var filePath = p.GetProperty( "path" ).GetString();
-		var fullPath = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Asset not found: {filePath}" } );
@@ -1511,7 +1549,7 @@ public class CreateMaterialHandler : IBridgeHandler
 		var subdir   = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Materials";
 
 		var fileName = name.EndsWith( ".vmat" ) ? name : $"{name}.vmat";
-		var fullPath = Path.Combine( rootPath, subdir, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, subdir, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Material already exists: {subdir}/{fileName}" } );
@@ -1583,7 +1621,7 @@ public class CreateSoundEventHandler : IBridgeHandler
 		var subdir   = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Sounds";
 
 		var fileName = name.EndsWith( ".sound" ) ? name : $"{name}.sound";
-		var fullPath = Path.Combine( rootPath, subdir, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, subdir, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Sound already exists: {subdir}/{fileName}" } );
@@ -1633,14 +1671,14 @@ public class CreatePrefabHandler : IBridgeHandler
 		if ( p.TryGetProperty( "path", out var pathProp ) )
 		{
 			var prefabRelPath = pathProp.GetString();
-			fullPath = Path.GetFullPath( Path.Combine( rootPath, prefabRelPath ) );
+			fullPath = ClaudeBridge.ResolveProjectPath( rootPath, prefabRelPath );
 		}
 		else
 		{
 			var name   = p.TryGetProperty( "name", out var n ) ? n.GetString() : go.Name;
 			var subdir = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Prefabs";
 			var fileName = name.EndsWith( ".prefab" ) ? name : $"{name}.prefab";
-			fullPath = Path.Combine( rootPath, subdir, fileName );
+			fullPath = ClaudeBridge.ResolveProjectPath( rootPath, subdir, fileName );
 		}
 		Directory.CreateDirectory( Path.GetDirectoryName( fullPath ) );
 
@@ -1673,7 +1711,7 @@ public class InstantiatePrefabHandler : IBridgeHandler
 
 		var prefabPath = p.GetProperty( "path" ).GetString();
 		var rootPath   = Project.Current.GetRootPath();
-		var fullPath   = Path.GetFullPath( Path.Combine( rootPath, prefabPath ) );
+		var fullPath   = ClaudeBridge.ResolveProjectPath( rootPath, prefabPath );
 
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Prefab not found: {prefabPath}" } );
@@ -1733,7 +1771,7 @@ public class GetPrefabInfoHandler : IBridgeHandler
 	{
 		var rootPath   = Project.Current.GetRootPath();
 		var prefabPath = p.GetProperty( "path" ).GetString();
-		var fullPath   = Path.GetFullPath( Path.Combine( rootPath, prefabPath ) );
+		var fullPath   = ClaudeBridge.ResolveProjectPath( rootPath, prefabPath );
 
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"Prefab not found: {prefabPath}" } );
@@ -1896,7 +1934,7 @@ public class CreatePlayerControllerHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -1951,7 +1989,7 @@ public class CreateNpcControllerHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -1998,7 +2036,7 @@ public class CreateGameManagerHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -2046,7 +2084,7 @@ public class CreateTriggerZoneHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -2107,7 +2145,7 @@ public class CreateRazorUIHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "UI";
 
 		var fileName = name.EndsWith( ".razor" ) ? name : $"{name}.razor";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -2177,10 +2215,7 @@ public class AddSyncPropertyHandler : IBridgeHandler
 		var propertyName = p.GetProperty( "propertyName" ).GetString();
 		var propertyType = p.TryGetProperty( "propertyType", out var ptProp ) ? ptProp.GetString() ?? "float" : "float";
 		var defaultValue = p.TryGetProperty( "defaultValue", out var dvProp ) ? dvProp.GetString() : null;
-		var fullPath     = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
-
-		if ( !fullPath.StartsWith( rootPath, StringComparison.OrdinalIgnoreCase ) )
-			return Task.FromResult<object>( new { error = "Path traversal denied" } );
+		var fullPath     = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File not found: {filePath}" } );
 
@@ -2227,10 +2262,7 @@ public class AddRpcMethodHandler : IBridgeHandler
 		var filePath   = p.GetProperty( "path" ).GetString();
 		var methodName = p.TryGetProperty( "methodName", out var m ) ? m.GetString() : "MyRpc";
 		var rpcType    = p.TryGetProperty( "rpcType", out var rt ) ? rt.GetString() : "Broadcast";
-		var fullPath   = Path.GetFullPath( Path.Combine( rootPath, filePath ) );
-
-		if ( !fullPath.StartsWith( rootPath, StringComparison.OrdinalIgnoreCase ) )
-			return Task.FromResult<object>( new { error = "Path traversal denied" } );
+		var fullPath   = ClaudeBridge.ResolveProjectPath( rootPath, filePath );
 		if ( !File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File not found: {filePath}" } );
 
@@ -2265,7 +2297,7 @@ public class CreateNetworkedPlayerHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -2332,7 +2364,7 @@ public class CreateLobbyManagerHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -2401,7 +2433,7 @@ public class CreateNetworkEventsHandler : IBridgeHandler
 		var directory = p.TryGetProperty( "directory", out var d ) ? d.GetString() : "Code";
 
 		var fileName = name.EndsWith( ".cs" ) ? name : $"{name}.cs";
-		var fullPath = Path.Combine( rootPath, directory, fileName );
+		var fullPath = ClaudeBridge.ResolveProjectPath( rootPath, directory, fileName );
 
 		if ( File.Exists( fullPath ) )
 			return Task.FromResult<object>( new { error = $"File already exists: {directory}/{fileName}" } );
@@ -2567,7 +2599,7 @@ public class SetProjectThumbnailHandler : IBridgeHandler
 	{
 		var rootPath   = Project.Current.GetRootPath();
 		var sourcePath = p.GetProperty( "sourcePath" ).GetString();
-		var fullSource = Path.GetFullPath( Path.Combine( rootPath, sourcePath ) );
+		var fullSource = ClaudeBridge.ResolveProjectPath( rootPath, sourcePath );
 
 		if ( !File.Exists( fullSource ) )
 			return Task.FromResult<object>( new { error = $"Source image not found: {sourcePath}" } );
@@ -2576,7 +2608,7 @@ public class SetProjectThumbnailHandler : IBridgeHandler
 		if ( ext != ".png" && ext != ".jpg" && ext != ".jpeg" )
 			return Task.FromResult<object>( new { error = "Thumbnail must be a .png or .jpg file" } );
 
-		var thumbDest = Path.Combine( rootPath, "thumb.png" );
+		var thumbDest = ClaudeBridge.ResolveProjectPath( rootPath, "thumb.png" );
 		File.Copy( fullSource, thumbDest, overwrite: true );
 
 		return Task.FromResult<object>( new { set = true, thumbnail = "thumb.png" } );
