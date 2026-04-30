@@ -16,6 +16,8 @@ export interface BridgeRequest {
   id: string;
   command: string;
   params: Record<string, unknown>;
+  /** Shared-secret token. The bridge silently drops any request without it. */
+  auth: string;
 }
 
 /** Response from the s&box Bridge. Check `success` before reading `data`. */
@@ -44,6 +46,36 @@ export class BridgeClient {
     this.host = host;
     this.port = port;
     this.ipcDir = path.join(os.tmpdir(), "sbox-bridge-ipc");
+  }
+
+  /**
+   * Reads the shared-secret token written by the bridge on startup.
+   * Returns null if the file is missing or unreadable -- the caller is
+   * expected to surface a clear error in that case, since the bridge
+   * will silently drop any request without a valid token.
+   *
+   * Token is read on every send rather than cached: it rotates on every
+   * editor restart, and the I/O cost (~100 bytes from a per-user folder)
+   * is negligible compared to the IPC round-trip.
+   */
+  private loadAuthToken(): string | null {
+    const appData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    if (!appData) return null;
+    const tokenPath = path.join(appData, "sbox-bridge", "token");
+    try {
+      return fs.readFileSync(tokenPath, "utf8").trim();
+    } catch {
+      return null;
+    }
+  }
+
+  private authMissingError(id: string): BridgeResponse {
+    return {
+      id,
+      success: false,
+      error:
+        "Auth token not found at %LOCALAPPDATA%\\sbox-bridge\\token. Restart s&box with the patched Bridge addon installed.",
+    };
   }
 
   /**
@@ -97,7 +129,11 @@ export class BridgeClient {
     }
 
     const id = `${++this.requestCounter}_${Date.now()}`;
-    const request: BridgeRequest = { id, command, params };
+
+    const auth = this.loadAuthToken();
+    if (!auth) return this.authMissingError(id);
+
+    const request: BridgeRequest = { id, command, params, auth };
 
     // Ensure IPC directory exists
     if (!fs.existsSync(this.ipcDir)) {
@@ -180,7 +216,11 @@ export class BridgeClient {
     }
 
     const id = `batch_${++this.requestCounter}_${Date.now()}`;
-    const request = { id, commands };
+
+    const auth = this.loadAuthToken();
+    if (!auth) return this.authMissingError(id);
+
+    const request = { id, commands, auth };
 
     if (!fs.existsSync(this.ipcDir)) {
       fs.mkdirSync(this.ipcDir, { recursive: true });
