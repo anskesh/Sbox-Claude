@@ -5,6 +5,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -30,6 +33,15 @@ public static class ClaudeBridge
 	// UTF-8 without BOM — Node.js JSON.parse rejects the BOM prefix
 	private static readonly Encoding _utf8NoBom = new UTF8Encoding( false );
 
+	// Shared-secret authentication for the IPC channel. Without this, any
+	// process running as the same user could drop a request file into the
+	// %TEMP% folder and have the editor execute it.
+	// Token is generated fresh each editor startup, written to the user's
+	// LocalAppData (which is per-user by default) and locked down with an
+	// explicit ACL when the platform supports it.
+	private static string _authToken;
+	private static string _authTokenPath;
+
 	static ClaudeBridge()
 	{
 		Log.Info( "[SboxBridge] Initializing..." );
@@ -52,6 +64,16 @@ public static class ClaudeBridge
 
 		try
 		{
+			// Authentication is mandatory — if we cannot generate or persist
+			// a token, the bridge refuses to start. Otherwise the IPC channel
+			// would be world-writable and accept commands from any local
+			// process under the same user.
+			if ( !InitializeAuth() )
+			{
+				Log.Warning( "[SboxBridge] Auth init failed — bridge will NOT start" );
+				return;
+			}
+
 			_ipcDir = Path.Combine( Path.GetTempPath(), "sbox-bridge-ipc" );
 			Directory.CreateDirectory( _ipcDir );
 
@@ -70,12 +92,99 @@ public static class ClaudeBridge
 			_pollTimer = new Timer( ReadRequestFiles, null, 500, 50 );
 
 			Log.Info( $"[SboxBridge] Bridge started — {_handlers.Count} handlers, IPC at {_ipcDir}" );
+			Log.Info( $"[SboxBridge] Auth token at {_authTokenPath}" );
 			Log.Info( "[SboxBridge] s&box Claude Bridge by sboxskins.gg — https://sboxskins.gg" );
 		}
 		catch ( Exception ex )
 		{
 			Log.Warning( $"[SboxBridge] Failed to start: {ex.Message}" );
 		}
+	}
+
+	/// <summary>
+	/// Generates a 32-byte random token, writes it to LocalAppData and tries
+	/// to restrict the file to the current user only. Returns false if any
+	/// step fails — bridge will refuse to start in that case.
+	/// </summary>
+	static bool InitializeAuth()
+	{
+		try
+		{
+			var localAppData = Environment.GetFolderPath( Environment.SpecialFolder.LocalApplicationData );
+			if ( string.IsNullOrEmpty( localAppData ) )
+			{
+				Log.Warning( "[SboxBridge] LocalAppData not available; cannot store auth token" );
+				return false;
+			}
+
+			var authDir = Path.Combine( localAppData, "sbox-bridge" );
+			Directory.CreateDirectory( authDir );
+			_authTokenPath = Path.Combine( authDir, "token" );
+
+			// Fresh 32-byte token on every editor startup. Old token files
+			// from previous sessions become invalid automatically.
+			var bytes = new byte[32];
+			RandomNumberGenerator.Fill( bytes );
+			_authToken = Convert.ToBase64String( bytes );
+
+			File.WriteAllText( _authTokenPath, _authToken, _utf8NoBom );
+			TryRestrictTokenAcl( _authTokenPath );
+
+			return true;
+		}
+		catch ( Exception ex )
+		{
+			Log.Warning( $"[SboxBridge] Auth init failed: {ex.Message}" );
+			_authToken = null;
+			_authTokenPath = null;
+			return false;
+		}
+	}
+
+	/// <summary>
+	/// On Windows, replace the file's DACL with a single rule granting full
+	/// control to the current user only (inheritance disabled). LocalAppData
+	/// is already per-user by default, so this is defence in depth — and a
+	/// no-op on platforms or sandboxes that block ACL APIs.
+	/// </summary>
+	static void TryRestrictTokenAcl( string path )
+	{
+		if ( !OperatingSystem.IsWindows() ) return;
+		try
+		{
+			var info = new FileInfo( path );
+			var sec = info.GetAccessControl();
+			sec.SetAccessRuleProtection( true, false );
+
+			var existing = sec.GetAccessRules( true, true, typeof( SecurityIdentifier ) );
+			foreach ( FileSystemAccessRule r in existing )
+				sec.RemoveAccessRule( r );
+
+			var sid = WindowsIdentity.GetCurrent().User;
+			sec.AddAccessRule( new FileSystemAccessRule(
+				sid, FileSystemRights.FullControl, AccessControlType.Allow ) );
+			info.SetAccessControl( sec );
+		}
+		catch ( Exception ex )
+		{
+			// Sandbox may block AccessControl APIs; default LocalAppData
+			// permissions are still per-user, so this is non-fatal.
+			Log.Info( $"[SboxBridge] Could not lock token ACL (relying on parent perms): {ex.Message}" );
+		}
+	}
+
+	/// <summary>
+	/// Returns true iff the request includes the correct shared secret in
+	/// its top-level "auth" field. Used by ProcessRequest to silently drop
+	/// any request the caller has not authenticated.
+	/// </summary>
+	static bool VerifyAuth( JsonElement root )
+	{
+		if ( string.IsNullOrEmpty( _authToken ) ) return false;
+		if ( !root.TryGetProperty( "auth", out var authProp ) ) return false;
+		var token = authProp.GetString();
+		if ( string.IsNullOrEmpty( token ) ) return false;
+		return string.Equals( token, _authToken, StringComparison.Ordinal );
 	}
 
 	// Pending requests read from disk, to be processed on main thread
@@ -335,6 +444,11 @@ public static class ClaudeBridge
 			try { response = ProcessRequest( item.json ).GetAwaiter().GetResult(); }
 			catch ( Exception ex ) { response = MakeError( null, $"Processing error: {ex.Message}" ); }
 
+			// Silent drop for unauthenticated requests: no response file is
+			// written, so the caller times out without learning whether the
+			// token was wrong, missing, or the bridge simply isn't running.
+			if ( response == null ) continue;
+
 			try
 			{
 				var responsePath = Path.Combine( _ipcDir, $"res_{item.responseId}.json" );
@@ -351,6 +465,14 @@ public static class ClaudeBridge
 	{
 		using var doc = JsonDocument.Parse( json );
 		var root = doc.RootElement;
+
+		// Authentication first — invalid/missing token produces no response.
+		if ( !VerifyAuth( root ) )
+		{
+			Log.Info( "[SboxBridge] Dropped unauthenticated request" );
+			return null;
+		}
+
 		var id = root.TryGetProperty( "id", out var idProp ) ? idProp.GetString() : null;
 		var command = root.TryGetProperty( "command", out var cmdProp ) ? cmdProp.GetString() : null;
 
